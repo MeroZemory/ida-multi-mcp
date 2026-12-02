@@ -22,7 +22,7 @@ import idc
 from . import compat
 from .api_core import _get_strings_cache
 from .rpc import tool
-from .sync import idasync, tool_timeout
+from .sync import idaread, tool_timeout
 from .utils import get_image_size
 
 
@@ -363,7 +363,7 @@ def _build_call_graph_summary(func_eas: list[int]) -> SurveyCallGraphSummary:
 
 
 @tool
-@idasync
+@idaread
 @tool_timeout(120.0)
 def survey_binary(
     detail_level: Annotated[str, "Detail level: 'standard' or 'minimal'"] = "standard",

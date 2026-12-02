@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from enum import IntEnum
+from typing import Any
 import idaapi
 import ida_kernwin
 import idc
@@ -88,6 +89,21 @@ def _suppress_dialogs_enabled() -> bool:
     return value not in ("0", "false", "no", "off")
 
 
+# Read-only tools are dispatched with MFF_READ. IDA's contract: MFF_WRITE
+# "will suspend execution if there is a modal dialog box on the screen", while
+# MFF_READ is safe for querying the database even when IDA "may be waiting for
+# [the user] to enter values into a modal dialog box". So with an xrefs
+# chooser, Jump box or warning open, reads keep working and only database
+# writes wait. Set IDA_MCP_READ_UNDER_MODAL=0 to dispatch everything with
+# MFF_WRITE again (every call then waits for open dialogs to close).
+_READ_UNDER_MODAL_ENV = "IDA_MCP_READ_UNDER_MODAL"
+
+
+def _read_under_modal_enabled() -> bool:
+    value = os.getenv(_READ_UNDER_MODAL_ENV, "").strip().lower()
+    return value not in ("0", "false", "no", "off")
+
+
 def _get_tool_timeout_seconds() -> float:
     value = os.getenv(_TOOL_TIMEOUT_ENV, "").strip()
     if value == "":
@@ -103,6 +119,13 @@ call_stack = queue.LifoQueue()
 
 
 _PENDING, _STARTED, _ABANDONED = "pending", "started", "abandoned"
+
+# IDA also services MFF_READ requests inside the nested event loop of a tool
+# that is still running (wait box, user_cancelled() polling, a dialog). Such a
+# request is handed back with this marker and queued again shortly, so it runs
+# after the outer tool instead of failing the reentrancy guard.
+_REQUEUE = object()
+_REQUEUE_DELAY_SEC = 0.05
 
 
 def _run_with_dialog_scope(ff):
@@ -122,8 +145,12 @@ def _run_with_dialog_scope(ff):
         ui_guard.end_tool()
 
 
-def _await_async_result(res_container, phase, phase_lock, request_id, name, cancel_event):
+def _await_async_result(res_container, phase, phase_lock, request, redispatch,
+                        name, cancel_event, writes):
     """Wait for an MFF_NOWAIT request, failing fast behind a modal dialog.
+
+    request is a one-item list holding the current exec request id; redispatch()
+    queues the callback again and returns the new id.
 
     A request that has not started yet can be abandoned: it is marked so that
     runned() skips it, so it never executes after the client saw an error.
@@ -137,14 +164,22 @@ def _await_async_result(res_container, phase, phase_lock, request_id, name, canc
             phase[0] = _ABANDONED
         # Best effort: the phase flag alone already makes runned() a no-op.
         with contextlib.suppress(Exception):
-            ida_kernwin.cancel_exec_request(request_id)
+            _ = ida_kernwin.cancel_exec_request(request[0])
         return True
 
     while True:
         try:
-            return res_container.get(timeout=0.1)
+            res = res_container.get(timeout=0.1)
         except queue.Empty:
-            pass
+            res = None
+        if res is _REQUEUE:
+            time.sleep(_REQUEUE_DELAY_SEC)
+            with phase_lock:
+                if phase[0] == _PENDING:
+                    request[0] = redispatch()
+            continue
+        if res is not None:
+            return res
 
         if cancel_event is not None and cancel_event.is_set() and _abandon():
             raise CancelledError("Request was cancelled before it started")
@@ -158,12 +193,26 @@ def _await_async_result(res_container, phase, phase_lock, request_id, name, canc
         with phase_lock:
             current = phase[0]
         if current == _PENDING and owner is None and _abandon():
+            if writes:
+                raise IDASyncError(
+                    f"IDA is showing a modal dialog {ui_guard.describe(dialog)}, open "
+                    f"for {age:.0f}s. '{name}' modifies the database, which IDA "
+                    f"does not allow while a modal dialog is open, so it was NOT "
+                    f"executed. Read-only tools keep working. Ask the user to "
+                    f"close the dialog, or call ui_dialogs(action='dismiss') if "
+                    f"that is intended, then retry."
+                )
             raise IDASyncError(
                 f"IDA is blocked by a modal dialog {ui_guard.describe(dialog)}, "
-                f"open for {age:.0f}s. IDA does not run requests while it is "
-                f"shown, so '{name}' was NOT executed. Ask the user to close "
-                f"it, or call ui_dialogs(action='dismiss') if that is "
-                f"intended, then retry."
+                f"open for {age:.0f}s, and did not run '{name}', so it was NOT "
+                f"executed. Ask the user to close it, or call "
+                f"ui_dialogs(action='dismiss') if that is intended, then retry."
+            )
+        if current == _PENDING and owner not in (None, name) and _abandon():
+            raise IDASyncError(
+                f"IDA is busy: tool '{owner}' is waiting on a dialog it opened "
+                f"({ui_guard.describe(dialog)}), so '{name}' was NOT executed. Call "
+                f"ui_dialogs(action='dismiss') to release it, then retry."
             )
         if current == _STARTED and owner == name:
             raise IDASyncError(
@@ -175,17 +224,29 @@ def _await_async_result(res_container, phase, phase_lock, request_id, name, canc
             )
 
 
-def _sync_wrapper(ff, cancel_event=None):
-    """Call a function ff with a specific IDA safety_mode."""
+def _sync_wrapper(ff, cancel_event=None, read_only=False):
+    """Call a function ff on the IDA main thread.
+
+    read_only tools use MFF_READ (they run even while a modal dialog is open);
+    everything else uses MFF_WRITE.
+    """
 
     res_container = queue.Queue()
     phase = [_PENDING]
     phase_lock = threading.Lock()
+    use_read = read_only and _read_under_modal_enabled()
+    flags = idaapi.MFF_READ if use_read else idaapi.MFF_WRITE
+    queued = ui_guard.is_installed() and threading.current_thread() is not threading.main_thread()
 
     def runned():
         with phase_lock:
             if phase[0] == _ABANDONED:
                 return  # the caller already gave up; never run late
+            if queued and not call_stack.empty():
+                # Serviced inside another tool's nested event loop: go back in
+                # the queue and run after it, rather than failing.
+                res_container.put(_REQUEUE)
+                return
             phase[0] = _STARTED
         if not call_stack.empty():
             # Non-blocking: a reentrant @idasync call from within another
@@ -218,15 +279,19 @@ def _sync_wrapper(ff, cancel_event=None):
             except queue.Empty:
                 pass
 
-    if ui_guard.is_installed() and threading.current_thread() is not threading.main_thread():
+    if queued:
         # GUI: queue the request instead of blocking inside execute_sync, so
         # the wait can notice a modal dialog and give up cleanly.
-        request_id = idaapi.execute_sync(runned, idaapi.MFF_WRITE | idaapi.MFF_NOWAIT)
+        def redispatch():
+            return idaapi.execute_sync(runned, flags | idaapi.MFF_NOWAIT)
+
+        request = [redispatch()]
         res = _await_async_result(
-            res_container, phase, phase_lock, request_id, ff.__name__, cancel_event
+            res_container, phase, phase_lock, request, redispatch,
+            ff.__name__, cancel_event, writes=not use_read,
         )
     else:
-        idaapi.execute_sync(runned, idaapi.MFF_WRITE)
+        idaapi.execute_sync(runned, flags)
         res = res_container.get()
     if isinstance(res, Exception):
         raise res
@@ -241,7 +306,7 @@ def _normalize_timeout(value: object) -> float | None:
         return None
 
 
-def sync_wrapper(ff, timeout_override: float | None = None):
+def sync_wrapper(ff, timeout_override: float | None = None, read_only: bool = False):
     """Wrapper to enable timeout and cancellation during IDA synchronization.
 
     Batch mode (dialog suppression) is scoped to the tool's own main-thread
@@ -317,33 +382,43 @@ def sync_wrapper(ff, timeout_override: float | None = None):
                 ida_kernwin.clr_cancelled()
 
         timed_ff.__name__ = ff.__name__
-        return _sync_wrapper(timed_ff, cancel_event)
-    return _sync_wrapper(ff, cancel_event)
+        return _sync_wrapper(timed_ff, cancel_event, read_only)
+    return _sync_wrapper(ff, cancel_event, read_only)
 
 
-def idasync(f):
-    """Run the function on the IDA main thread in write mode.
-    
-    This is the unified decorator for all IDA synchronization.
-    Previously there were separate @idaread and @idawrite decorators,
-    but since read-only operations in IDA might actually require write
-    access (e.g., decompilation), we now use a single decorator.
-    """
+def _make_sync_decorator(read_only: bool):
+    def decorator(f):
+        @functools.wraps(f)
+        def wrapper(*args, **kwargs):
+            ff = functools.partial(f, *args, **kwargs)
+            # partial has no __name__ of its own; the dispatch path reports it.
+            _ = functools.update_wrapper(ff, f)
+            timeout_override = _normalize_timeout(
+                getattr(f, "__ida_mcp_timeout_sec__", None)
+            )
+            return sync_wrapper(ff, timeout_override, read_only=read_only)
 
-    @functools.wraps(f)
-    def wrapper(*args, **kwargs):
-        ff = functools.partial(f, *args, **kwargs)
-        ff.__name__ = f.__name__
-        timeout_override = _normalize_timeout(
-            getattr(f, "__ida_mcp_timeout_sec__", None)
-        )
-        return sync_wrapper(ff, timeout_override)
+        # Marker for tests and introspection: which dispatch mode a tool uses.
+        marked: Any = wrapper
+        marked.__ida_mcp_read_only__ = read_only
+        return marked
 
-    return wrapper
+    return decorator
 
 
-# Backwards compatibility aliases
-idaread = idasync
+idasync = _make_sync_decorator(read_only=False)
+idasync.__doc__ = """Run the function on the IDA main thread in write mode (MFF_WRITE).
+
+The safe default: use it for anything that may modify the database. IDA holds
+these requests while a modal dialog is open."""
+
+idaread = _make_sync_decorator(read_only=True)
+idaread.__doc__ = """Run a read-only function on the IDA main thread (MFF_READ).
+
+Only for code that does not modify the database. IDA runs these even while
+the user has a modal dialog open (xrefs chooser, Jump box, a warning), so
+read tools keep working. Decompilation counts as a read."""
+
 idawrite = idasync
 
 

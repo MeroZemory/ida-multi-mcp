@@ -445,3 +445,135 @@ def test_profile_timeout_never_raises_inside_the_guard_tick(sync_mod):
     other = types.SimpleNamespace(f_globals={"__name__": "some.tool.module"})
     assert not guard.is_guard_frame(other)
 
+
+# ---------------------------------------------------------------------------
+# Read-only dispatch: MFF_READ keeps working while a user dialog is open
+# ---------------------------------------------------------------------------
+# IDA's contract (ida_kernwin docs): MFF_WRITE "will suspend execution if there
+# is a modal dialog box on the screen"; MFF_READ is safe for queries even while
+# IDA waits for the user in a modal dialog. Verified live on IDA 9.5 with the
+# "xrefs to ..." chooser and the Jump box open.
+
+
+@pytest.fixture
+def flag_spy(gui_guard):
+    guard, queued = gui_guard
+    idaapi: Any = sys.modules["idaapi"]
+    idaapi.MFF_READ = 0x1
+    idaapi.MFF_WRITE = 0x2
+    flags = []
+    inner = idaapi.execute_sync.side_effect
+
+    def _spy(callback, f):
+        flags.append(f)
+        return inner(callback, f)
+
+    idaapi.execute_sync.side_effect = _spy
+    return guard, queued, flags
+
+
+def _run_in_thread(fn):
+    box = {}
+    t = threading.Thread(target=lambda: box.update(r=_safe(fn)), daemon=True)
+    t.start()
+    return t, box
+
+
+def _safe(fn):
+    try:
+        return fn()
+    except Exception as e:  # noqa: BLE001 - asserted by callers
+        return e
+
+
+def _service(queued, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while not queued and time.monotonic() < deadline:
+        time.sleep(0.01)
+    queued.pop(0)()
+
+
+def test_read_tools_dispatch_with_mff_read(sync_mod, flag_spy):
+    _guard, queued, flags = flag_spy
+
+    @sync_mod.idaread
+    def reader():
+        return "read"
+
+    @sync_mod.idasync
+    def writer():
+        return "write"
+
+    for fn, want in ((reader, "read"), (writer, "write")):
+        t, box = _run_in_thread(fn)
+        _service(queued)
+        t.join(3)
+        assert box["r"] == want
+    assert flags[0] & 0x1 and not flags[0] & 0x2, "read tool must use MFF_READ"
+    assert flags[1] & 0x2, "write tool must keep MFF_WRITE"
+    assert getattr(reader, "__ida_mcp_read_only__") is True
+    assert getattr(writer, "__ida_mcp_read_only__") is False
+
+
+def test_read_under_modal_can_be_disabled(sync_mod, flag_spy, monkeypatch):
+    monkeypatch.setenv("IDA_MCP_READ_UNDER_MODAL", "0")
+    _guard, queued, flags = flag_spy
+
+    @sync_mod.idaread
+    def reader():
+        return "read"
+
+    t, box = _run_in_thread(reader)
+    _service(queued)
+    t.join(3)
+    assert box["r"] == "read" and flags[0] & 0x2
+
+
+def test_read_serviced_inside_a_running_tool_is_requeued_not_failed(sync_mod, flag_spy):
+    """IDA services MFF_READ inside another tool's nested event loop (wait box,
+    user_cancelled polling). That used to raise "Call stack is not empty"; it
+    must instead wait and run after the outer tool."""
+    _guard, queued, _flags = flag_spy
+    sync_mod.call_stack.put("outer_tool")  # a tool is mid-run on the main thread
+    ran = []
+
+    @sync_mod.idaread
+    def reader():
+        ran.append(True)
+        return "late but fine"
+
+    t, box = _run_in_thread(reader)
+    _service(queued)          # serviced while outer_tool is still running
+    time.sleep(0.15)
+    assert not ran and "r" not in box, "must not run or fail while nested"
+    sync_mod.call_stack.get_nowait()  # outer tool finishes
+    _service(queued)          # the re-queued request
+    t.join(3)
+    assert box["r"] == "late but fine" and ran == [True]
+
+
+def test_write_behind_user_dialog_says_reads_still_work(sync_mod, gui_guard):
+    guard, _queued = gui_guard
+    _set_modal(guard, title="xrefs to g_config_flag")
+
+    @sync_mod.idasync
+    def rename():
+        return "never"
+
+    with pytest.raises(sync_mod.IDASyncError) as exc:
+        _call_without_hanging(rename, timeout=5)
+    msg = str(exc.value)
+    assert "xrefs to g_config_flag" in msg
+    assert "modifies the database" in msg and "Read-only tools keep working" in msg
+
+
+def test_request_behind_another_tools_stuck_dialog_fails_fast(sync_mod, gui_guard):
+    guard, _queued = gui_guard
+    _set_modal(guard, title="Please enter a string", owner="py_eval")
+
+    @sync_mod.idaread
+    def reader():
+        return "never"
+
+    with pytest.raises(sync_mod.IDASyncError, match="tool 'py_eval' is waiting on a dialog"):
+        _call_without_hanging(reader, timeout=5)

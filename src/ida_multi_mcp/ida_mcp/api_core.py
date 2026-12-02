@@ -18,7 +18,7 @@ import idc
 
 from . import compat
 from .rpc import tool
-from .sync import idasync, tool_timeout
+from .sync import idaread, idasync, tool_timeout
 
 # Cached strings list: [(ea, text), ...]
 _strings_cache: list[tuple[int, str]] | None = None
@@ -122,7 +122,7 @@ def init_caches():
 
 
 @tool
-@idasync
+@idaread
 @tool_timeout(120.0)
 def refresh_caches() -> dict:
     """Force-refresh all caches (strings, functions, globals)."""
@@ -195,7 +195,7 @@ def _parse_func_query(query: str) -> int:
 
 
 @tool
-@idasync
+@idaread
 def lookup_funcs(
     queries: Annotated[list[str] | str, "Address(es) or name(s)"],
 ) -> list[dict]:
@@ -312,7 +312,7 @@ def int_convert(
 
 
 @tool
-@idasync
+@idaread
 def list_funcs(
     queries: Annotated[
         list[ListQuery] | ListQuery | str,
@@ -347,7 +347,7 @@ def list_funcs(
 
 
 @tool
-@idasync
+@idaread
 def list_globals(
     queries: Annotated[
         list[ListQuery] | ListQuery | str,
@@ -380,7 +380,7 @@ def list_globals(
 
 
 @tool
-@idasync
+@idaread
 def imports(
     offset: Annotated[int, "Offset"],
     count: Annotated[int, "Count (0=all)"],
@@ -412,7 +412,7 @@ def imports(
 
 
 @tool
-@idasync
+@idaread
 def find_regex(
     pattern: Annotated[str, "Regex pattern to search for in strings"],
     limit: Annotated[int, "Max matches (default: 30, max: 500)"] = 30,
@@ -484,7 +484,7 @@ def _build_health_payload() -> dict:
 
 
 @tool
-@idasync
+@idaread
 def server_health() -> dict:
     """Health/ready probe for MCP server and current IDB state. Returns
     uptime, IDB path, auto-analysis status, Hex-Rays availability, and
@@ -534,7 +534,7 @@ def _auto_state_label(finished: bool) -> str:
 
 
 @tool
-@idasync
+@idaread
 def analysis_status() -> dict:
     """Check whether IDA's auto-analysis has work outstanding. Non-blocking.
 
@@ -696,7 +696,7 @@ def _collect_imports() -> list[dict]:
 
 
 @tool
-@idasync
+@idaread
 @tool_timeout(60.0)
 def func_query(
     queries: Annotated[list[dict] | dict,
@@ -778,7 +778,7 @@ def func_query(
 
 
 @tool
-@idasync
+@idaread
 def imports_query(
     queries: Annotated[list[dict] | dict,
         "Import query: filter (import name pattern), module (module name pattern), offset, count"],

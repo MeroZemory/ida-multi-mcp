@@ -45,6 +45,7 @@ _sync_stub.IDAError = IDAError
 _sync_stub.IDASyncError = type("IDASyncError", (Exception,), {})
 _sync_stub.CancelledError = type("CancelledError", (Exception,), {})
 _sync_stub.idasync = lambda f: f  # no-op decorator
+_sync_stub.idaread = lambda f: f  # no-op decorator
 _sync_stub.ida_major = 9
 sys.modules[f"{_PKG}.sync"] = _sync_stub
 

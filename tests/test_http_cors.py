@@ -34,6 +34,7 @@ def http_module(monkeypatch):
 
     sync = types.ModuleType("ida_multi_mcp.ida_mcp.sync")
     sync.idasync = lambda f: f  # no-op decorator
+    sync.idaread = lambda f: f  # no-op decorator
     monkeypatch.setitem(sys.modules, "ida_multi_mcp.ida_mcp.sync", sync)
 
     # Fake MCP_SERVER with the attributes http.py touches at import time.

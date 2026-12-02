@@ -9,10 +9,13 @@ Last updated: 2026-11-24
 <details>
 <summary>"IDA is blocked by a modal dialog ..." / tool calls hang while a dialog is open</summary>
 
-IDA runs no MCP request while a modal dialog is open. Requests now fail after
-`IDA_MCP_MODAL_WAIT_SEC` (default 3s) with the dialog's title instead of hanging, and are
-abandoned, so they do not run later when the dialog closes. Close the dialog and retry, or
-call `ui_dialogs(action="list")` to see it and `ui_dialogs(action="dismiss")` to close it.
+Read-only tools and resources keep working while a modal dialog (xrefs window, Jump box,
+warning, ...) is open: they are dispatched with IDA's `MFF_READ`, which IDA runs even then.
+Tools that modify the database use `MFF_WRITE`, which IDA holds until the dialog closes;
+they fail after `IDA_MCP_MODAL_WAIT_SEC` (default 3s) with the dialog's title instead of
+hanging, and are abandoned, so they do not run later when the dialog closes. Close the dialog
+and retry, or call `ui_dialogs(action="list")` to see it and `ui_dialogs(action="dismiss")`
+to close it. `IDA_MCP_READ_UNDER_MODAL=0` dispatches everything with `MFF_WRITE` again.
 
 Dialogs raised by a tool itself are answered with their defaults (batch mode, scoped to
 that tool's run) and never shown. Set `IDA_MCP_SUPPRESS_DIALOGS=0` to see them instead;
