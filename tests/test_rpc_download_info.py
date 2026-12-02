@@ -31,6 +31,7 @@ if f"{_PKG}.sync" not in sys.modules:
     _sync.IDASyncError = type("IDASyncError", (Exception,), {})
     _sync.CancelledError = type("CancelledError", (Exception,), {})
     _sync.idasync = lambda f: f
+    _sync.idaread = lambda f: f
     _sync.ida_major = 9
     sys.modules[f"{_PKG}.sync"] = _sync
 

@@ -31,7 +31,7 @@ import idc
 from . import compat
 from .api_analysis import _decode_insn_at
 from .rpc import tool
-from .sync import idasync, tool_timeout
+from .sync import idaread, tool_timeout
 from .utils import (
     decompile_function_safe,
     extract_function_constants,
@@ -377,7 +377,7 @@ def _arch() -> str:
 
 
 @tool
-@idasync
+@idaread
 @tool_timeout(180.0)
 def func_features(
     addrs: Annotated[
@@ -420,7 +420,7 @@ def func_features(
 
 
 @tool
-@idasync
+@idaread
 def binary_fingerprint() -> BinaryFingerprintResult:
     """Content fingerprint of the loaded binary for similarity index keying.
 
@@ -485,7 +485,7 @@ def _func_jtrans_tokens(ea: int) -> list[str]:
 
 
 @tool
-@idasync
+@idaread
 @tool_timeout(180.0)
 def func_tokens(
     addrs: Annotated[
