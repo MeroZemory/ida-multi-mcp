@@ -1123,8 +1123,16 @@ def get_callees(addr: str) -> list[dict]:
                         )
             current_ea = idc.next_head(current_ea, func_end)
 
-        unique_callee_tuples = {tuple(callee.items()) for callee in callees}
-        unique_callees = [dict(callee) for callee in unique_callee_tuples]
+        # Dedupe in call-site order. A set here made the order depend on string
+        # hash randomization, so the same function listed its callees
+        # differently from one run to the next.
+        seen: set[tuple[tuple[str, str], ...]] = set()
+        unique_callees: list[dict[str, str]] = []
+        for callee in callees:
+            key = tuple(callee.items())
+            if key not in seen:
+                seen.add(key)
+                unique_callees.append(callee)
         return unique_callees
     except Exception:
         return []
