@@ -1,7 +1,10 @@
-from typing import Annotated
+from collections.abc import Iterable, Iterator
+from typing import IO, Annotated, Any
 import ast
+import contextlib
 import io
 import sys
+import threading
 import idaapi
 import idc
 import ida_bytes
@@ -56,7 +59,7 @@ def _optional_ida_import(module_name):
     return _OPTIONAL_IDA_MODULE_CACHE[module_name]
 
 
-def _execute_py_eval_code(code: str, exec_globals: dict) -> str | None:
+def _execute_py_eval_code(code: str, exec_globals: dict[str, Any]) -> str | None:  # pyright: ignore[reportExplicitAny]
     tree = ast.parse(code, mode="exec")
 
     def _eval_expr(expr_node: ast.expr) -> str | None:
@@ -93,26 +96,109 @@ def _execute_py_eval_code(code: str, exec_globals: dict) -> str | None:
     return None
 
 
+# ============================================================================
+# Per-thread output capture
+# ============================================================================
+#
+# py_eval used to swap the process-wide sys.stdout/sys.stderr. While it ran,
+# every other thread's print() landed in the tool result instead of IDA's Output
+# window - most visibly the MCP HTTP thread's "[MCP] >> ..." request log. The
+# router below is installed in their place: writes from a thread that is
+# capturing go to its buffer, everything else goes to the stream that was there
+# before.
+
+
+class _ThreadRoutedStream:
+    """sys.stdout/sys.stderr stand-in that routes writes by calling thread."""
+
+    def __init__(self, fallback: IO[str] | None) -> None:
+        self.fallback: IO[str] | None = fallback
+        self.users: int = 0
+        self._local: threading.local = threading.local()
+
+    def buffers(self) -> list[io.StringIO]:
+        """This thread's capture stack (innermost last)."""
+        stack: list[io.StringIO] | None = getattr(self._local, "stack", None)
+        if stack is None:
+            stack = []
+            self._local.stack = stack
+        return stack
+
+    def _target(self) -> IO[str] | None:
+        stack = self.buffers()
+        return stack[-1] if stack else self.fallback
+
+    def write(self, text: str) -> int:
+        target = self._target()
+        if target is None:  # no console (pythonw); drop like print() would
+            return len(text)
+        return target.write(text)
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        for line in lines:
+            _ = self.write(line)
+
+    def flush(self) -> None:
+        target = self._target()
+        if target is not None:
+            target.flush()
+
+    def __getattr__(self, name: str) -> Any:  # pyright: ignore[reportAny]
+        # encoding, isatty, fileno, ... of whichever stream this thread sees.
+        return getattr(self._target(), name)  # pyright: ignore[reportAny]
+
+
+_ROUTE_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _capture_thread_output() -> Iterator[tuple[io.StringIO, io.StringIO]]:
+    """Capture stdout/stderr written by the current thread only."""
+    buffers = {"stdout": io.StringIO(), "stderr": io.StringIO()}
+    routes: dict[str, _ThreadRoutedStream] = {}
+    with _ROUTE_LOCK:
+        for name in buffers:
+            current: object = getattr(sys, name)
+            if isinstance(current, _ThreadRoutedStream):
+                route = current
+            else:
+                route = _ThreadRoutedStream(current)  # pyright: ignore[reportArgumentType]
+                setattr(sys, name, route)
+            route.users += 1
+            routes[name] = route
+    for name, route in routes.items():
+        route.buffers().append(buffers[name])
+    try:
+        yield buffers["stdout"], buffers["stderr"]
+    finally:
+        for name, route in routes.items():
+            stack = route.buffers()
+            if stack and stack[-1] is buffers[name]:
+                _ = stack.pop()
+        with _ROUTE_LOCK:
+            for name, route in routes.items():
+                route.users -= 1
+                # Leave sys.<name> alone if something replaced the router meanwhile.
+                if route.users == 0 and getattr(sys, name) is route:
+                    setattr(sys, name, route.fallback)
+
+
 @tool
 @idasync
 @unsafe
 def py_eval(
     code: Annotated[str, "Python code"],
-) -> dict:
+) -> dict[str, str]:
     """Execute Python code in IDA context.
     Returns dict with result/stdout/stderr.
     Has access to all IDA API modules.
     Supports Jupyter-style evaluation."""
-    # Capture stdout/stderr
-    stdout_capture = io.StringIO()
-    stderr_capture = io.StringIO()
-    old_stdout = sys.stdout
-    old_stderr = sys.stderr
+    with _capture_thread_output() as (stdout_capture, stderr_capture):
+        return _py_eval_captured(code, stdout_capture, stderr_capture)
 
+
+def _py_eval_captured(code: str, stdout_capture: io.StringIO, stderr_capture: io.StringIO) -> dict[str, str]:
     try:
-        sys.stdout = stdout_capture
-        sys.stderr = stderr_capture
-
         # Security: restricted builtins - remove dangerous functions that enable
         # arbitrary file/network/process access outside IDA's analysis context.
 
@@ -232,6 +318,3 @@ def py_eval(
             "stdout": stdout_capture.getvalue(),
             "stderr": stderr_capture.getvalue() + traceback.format_exc(),
         }
-    finally:
-        sys.stdout = old_stdout
-        sys.stderr = old_stderr
