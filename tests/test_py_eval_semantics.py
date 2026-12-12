@@ -97,6 +97,7 @@ def _loaded_api_python():
         sys.modules["ida_multi_mcp.ida_mcp.sync"] = _module(
             "ida_multi_mcp.ida_mcp.sync",
             idasync=lambda f: f,
+            idaread=lambda f: f,
         )
         sys.modules["ida_multi_mcp.ida_mcp.utils"] = _module(
             "ida_multi_mcp.ida_mcp.utils",
