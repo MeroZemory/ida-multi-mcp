@@ -2,6 +2,7 @@ import importlib.util
 import sys
 import tempfile
 import types
+from typing import Any
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -110,6 +111,7 @@ def _loaded_api_python():
             "ida_multi_mcp.ida_mcp.api_python",
             API_PYTHON,
         )
+        assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
@@ -258,3 +260,81 @@ class PyEvalSemanticsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PyEvalOutputIsolationTest(unittest.TestCase):
+    """py_eval must capture only what *its* code prints.
+
+    The MCP HTTP thread logs every request ("[MCP] >> ...") with print(). py_eval
+    used to swap the process-wide sys.stdout, so those lines landed in the tool's
+    "stdout" field and vanished from IDA's Output window.
+    """
+
+    def _print_from_other_thread(self, text, stream="stdout"):
+        import threading
+
+        def worker():
+            print(text, file=getattr(sys, stream))
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        return "ok"
+
+    def _run(self, code, hook):
+        import io
+        real_out, real_err = io.StringIO(), io.StringIO()
+        saved = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = real_out, real_err
+        try:
+            with _loaded_api_python() as api_python:
+                kernwin: Any = sys.modules["ida_kernwin"]
+                kernwin.hook = hook
+                result = api_python.py_eval(code)
+            restored = (sys.stdout is real_out, sys.stderr is real_err)
+        finally:
+            sys.stdout, sys.stderr = saved
+        return result, real_out.getvalue(), real_err.getvalue(), restored
+
+    def test_other_threads_output_is_not_captured(self):
+        result, real_out, _, restored = self._run(
+            "print('mine')\nida_kernwin.hook()\nprint('mine again')",
+            lambda: self._print_from_other_thread("[MCP] >> list_funcs({})"),
+        )
+        self.assertEqual(result["stdout"], "mine\nmine again\n")
+        self.assertIn("[MCP] >> list_funcs({})", real_out)
+        self.assertNotIn("mine", real_out)
+        self.assertEqual(restored, (True, True))
+
+    def test_other_threads_stderr_is_not_captured(self):
+        result, _, real_err, _ = self._run(
+            "import ida_kernwin\nida_kernwin.hook()\nresult = 1",
+            lambda: self._print_from_other_thread("worker warning", "stderr"),
+        )
+        self.assertEqual(result["stderr"], "")
+        self.assertIn("worker warning", real_err)
+
+    def test_streams_restored_after_exception(self):
+        result, _, _, restored = self._run("print('before')\nraise ValueError('boom')", None)
+        self.assertEqual(result["stdout"], "before\n")
+        self.assertIn("ValueError: boom", result["stderr"])
+        self.assertEqual(restored, (True, True))
+
+    def test_stream_replaced_during_eval_is_kept(self):
+        """If IDA (or anything) installs a new sys.stdout mid-run, don't clobber it."""
+        import io
+        replacement = io.StringIO()
+
+        def swap():
+            sys.stdout = replacement
+            return "ok"
+
+        saved = sys.stdout
+        try:
+            with _loaded_api_python() as api_python:
+                kernwin: Any = sys.modules["ida_kernwin"]
+                kernwin.hook = swap
+                api_python.py_eval("ida_kernwin.hook()")
+            self.assertIs(sys.stdout, replacement)
+        finally:
+            sys.stdout = saved
