@@ -17,12 +17,13 @@ import ida_xref
 import ida_ua
 import ida_name
 import idc
-
 from . import compat
 from .rpc import tool
 from .sync import idasync, tool_timeout
 from .utils import (
     parse_address,
+    parse_int_arg,
+    check_choice,
     normalize_list_input,
     normalize_dict_list,
     paginate,
@@ -608,35 +609,27 @@ def find_bytes(
     if limit <= 0 or limit > 10000:
         limit = 10000
 
+    # Regression note (IDA 9.x): the old implementation compiled the pattern
+    # with parse_binpat_str and looped ida_bytes.bin_search(ea, max, vec, flags)
+    # treating the return as a scalar ea. In IDA 9.0+ that overload returns a
+    # tuple (ea, index), so `ea != BADADDR` is always true and `hex(ea)` raised
+    # TypeError -- swallowed by the bare except -> every search returned n=0.
+    # It also mis-checked parse_binpat_str's return (which is
+    # '' on success, non-empty on failure, None on empty input -- not a bool).
+    # We now route through compat.find_pattern, which uses ida_bytes.find_bytes
+    # on 9.0+ (scalar return, native wildcard handling) and legacy bin_search
+    # with tuple-unwrapping on 8.x. Verified live on IDA 9.3 and 9.5.
     results = []
     for pattern in patterns:
         matches = []
         skipped = 0
         more = False
         try:
-            # Parse the pattern
-            compiled = ida_bytes.compiled_binpat_vec_t()
-            err = ida_bytes.parse_binpat_str(
-                compiled, compat.inf_get_min_ea(), pattern, 16
-            )
-            if err:
-                results.append(
-                    {
-                        "pattern": pattern,
-                        "matches": [],
-                        "n": 0,
-                        "cursor": {"done": True},
-                    }
-                )
-                continue
-
-            # Search with early exit
-            ea = compat.inf_get_min_ea()
+            min_ea = compat.inf_get_min_ea()
             max_ea = compat.inf_get_max_ea()
-            while ea != idaapi.BADADDR:
-                ea = ida_bytes.bin_search(
-                    ea, max_ea, compiled, ida_bytes.BIN_SEARCH_FORWARD
-                )
+            ea = min_ea
+            while ea != idaapi.BADADDR and ea < max_ea:
+                ea = compat.find_pattern(ea, max_ea, pattern)
                 if ea != idaapi.BADADDR:
                     if skipped < offset:
                         skipped += 1
@@ -644,9 +637,7 @@ def find_bytes(
                         matches.append(hex(ea))
                         if len(matches) >= limit:
                             # Check if there's more
-                            next_ea = ida_bytes.bin_search(
-                                ea + 1, max_ea, compiled, ida_bytes.BIN_SEARCH_FORWARD
-                            )
+                            next_ea = compat.find_pattern(ea + 1, max_ea, pattern)
                             more = next_ea != idaapi.BADADDR
                             break
                     ea += 1
@@ -808,27 +799,22 @@ def find(
             skipped = 0
             more = False
             try:
+                # IDA 9.x: the raw bytes+mask bin_search overload raises TypeError
+                # from the SWIG layer (swallowed here -> 0 matches). Route through
+                # compat.find_bytes_masked, which uses ida_bytes.find_bytes on 9.0+.
                 ea = compat.inf_get_min_ea()
                 max_ea = compat.inf_get_max_ea()
                 mask = b"\xFF" * len(pattern_bytes)
-                flags = ida_bytes.BIN_SEARCH_FORWARD | ida_bytes.BIN_SEARCH_NOSHOW
-                while ea != idaapi.BADADDR:
-                    ea = ida_bytes.bin_search(
-                        ea, max_ea, pattern_bytes, mask, len(pattern_bytes), flags
-                    )
+                while ea != idaapi.BADADDR and ea < max_ea:
+                    ea = compat.find_bytes_masked(ea, max_ea, pattern_bytes, mask)
                     if ea != idaapi.BADADDR:
                         if skipped < offset:
                             skipped += 1
                         else:
                             matches.append(hex(ea))
                             if len(matches) >= limit:
-                                next_ea = ida_bytes.bin_search(
-                                    ea + 1,
-                                    max_ea,
-                                    pattern_bytes,
-                                    mask,
-                                    len(pattern_bytes),
-                                    flags,
+                                next_ea = compat.find_bytes_masked(
+                                    ea + 1, max_ea, pattern_bytes, mask
                                 )
                                 more = next_ea != idaapi.BADADDR
                                 break
@@ -855,11 +841,12 @@ def find(
     elif type == "immediate":
         # Search for immediate values
         for value in targets:
-            if isinstance(value, str):
-                try:
-                    value = int(value, 0)
-                except ValueError:
-                    value = 0
+            try:
+                value = parse_int_arg(value, "immediate target")
+            except Exception as e:
+                results.append({"query": value, "matches": [], "count": 0,
+                                "cursor": {"done": True}, "error": str(e)})
+                continue
 
             matches = []
             skipped = 0
@@ -885,9 +872,12 @@ def find(
                         continue
                     for normalized, size, pattern_bytes in candidates:
                         ea = seg.start_ea
+                        seg_mask = b"\xFF" * size
                         while ea != idaapi.BADADDR and ea < seg.end_ea:
-                            ea = ida_bytes.bin_search(
-                                ea, seg.end_ea, pattern_bytes, b"\xFF" * size, size, ida_bytes.BIN_SEARCH_FORWARD
+                            # IDA 9.x: raw bytes+mask bin_search overload is broken;
+                            # go through compat.find_bytes_masked (find_bytes on 9.0+).
+                            ea = compat.find_bytes_masked(
+                                ea, seg.end_ea, pattern_bytes, seg_mask
                             )
                             if ea == idaapi.BADADDR:
                                 break
@@ -1167,6 +1157,22 @@ def _scan_insn_ranges(
 # ============================================================================
 
 
+def _c_declaration(func: idaapi.func_t) -> str | None:
+    """Named C declaration for a function, e.g. 'int __fastcall fib(int n)'.
+
+    Uses the applied type when there is one, otherwise IDA's guess, so an
+    untyped function still gets a usable header line.
+    """
+    name = ida_funcs.get_func_name(func.start_ea)
+    decl = ida_typeinf.print_type(func.start_ea, ida_typeinf.PRTYPE_1LINE)
+    if decl:
+        return decl.rstrip(";")
+    tif = ida_typeinf.tinfo_t()
+    if ida_nalt.get_tinfo(tif, func.start_ea) or ida_typeinf.guess_tinfo(tif, func.start_ea):
+        return tif._print(name, ida_typeinf.PRTYPE_1LINE)
+    return None
+
+
 @tool
 @idasync
 def export_funcs(
@@ -1179,6 +1185,7 @@ def export_funcs(
 
     Prefer this over looping a per-function tool — one call instead of N round
     trips against a single-threaded IDA instance."""
+    check_choice(format, ("json", "c_header", "prototypes"), "format")
     addrs = normalize_list_input(addrs)
     results = []
 
@@ -1194,6 +1201,7 @@ def export_funcs(
                 "addr": addr,
                 "name": ida_funcs.get_func_name(func.start_ea),
                 "prototype": get_prototype(func),
+                "declaration": _c_declaration(func),
                 "size": hex(func.end_ea - func.start_ea),
                 "comments": get_all_comments(ea),
             }
@@ -1212,8 +1220,10 @@ def export_funcs(
         # Generate C header file
         lines = ["// Auto-generated by ida-multi-mcp", ""]
         for func in results:
-            if "prototype" in func and func["prototype"]:
-                lines.append(f"{func['prototype']};")
+            # prototype is the bare type ("int __fastcall(int)") and has no
+            # name, which produced headers that declare nothing.
+            if func.get("declaration"):
+                lines.append(f"{func['declaration']};")
         return {"format": "c_header", "content": "\n".join(lines)}
 
     elif format == "prototypes":
@@ -1386,6 +1396,8 @@ def xref_query(
         count = query.get("count", 100)
 
         try:
+            check_choice(direction, ("to", "from", "both"), "direction")
+            check_choice(type_filter, ("all", "code", "data"), "type_filter")
             ea = parse_address(addr_str)
             xrefs_raw: list[dict] = []
             seen: set[tuple] = set()
@@ -1451,12 +1463,13 @@ def insn_query(
         offset = pattern.get("offset", 0)
         count = min(pattern.get("count", 500), 5000)
 
-        op0 = pattern.get("op0")
-        op1 = pattern.get("op1")
-        op2 = pattern.get("op2")
-        op_any = pattern.get("op_any")
-
         try:
+            # JSON callers send operands as "0x10" strings; the scanner compares
+            # ints, so an uncoerced string never matched anything.
+            op0, op1, op2, op_any = (
+                None if pattern.get(k) is None else parse_int_arg(pattern.get(k), k)
+                for k in ("op0", "op1", "op2", "op_any")
+            )
             ranges, range_error = _resolve_insn_scan_ranges(pattern, allow_broad=not mnem)
             if range_error:
                 results.append({"pattern": pattern, "error": range_error, "matches": []})
@@ -1464,7 +1477,7 @@ def insn_query(
 
             matched_addrs, more, scanned, capped, total = _scan_insn_ranges(
                 ranges, mnem, op0, op1, op2, op_any,
-                count=count, offset=offset, max_scan_insns=500_000,
+                limit=count, offset=offset, max_scan_insns=500_000,
             )
 
             matches = []
