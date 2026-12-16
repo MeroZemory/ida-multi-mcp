@@ -17,9 +17,10 @@ hanging, and are abandoned, so they do not run later when the dialog closes. Clo
 and retry, or call `ui_dialogs(action="list")` to see it and `ui_dialogs(action="dismiss")`
 to close it. `IDA_MCP_READ_UNDER_MODAL=0` dispatches everything with `MFF_WRITE` again.
 
-Dialogs raised by a tool itself are answered with their defaults (batch mode, scoped to
-that tool's run) and never shown. Set `IDA_MCP_SUPPRESS_DIALOGS=0` to see them instead;
-message boxes are then auto-dismissed (`IDA_MCP_DIALOG_POLICY=report` turns that off).
+A dialog raised by a tool itself is shown as usual, and calls waiting behind it fail fast
+with its title. Two opt-ins answer such dialogs instead: `IDA_MCP_SUPPRESS_DIALOGS=1`
+answers them with their defaults (batch mode, scoped to that tool's run) and never shows
+them, and `IDA_MCP_DIALOG_POLICY=dismiss` auto-dismisses a message box the tool raised.
 If IDA stops showing dialogs at all, `ui_dialogs(action="unstick")` resets a leaked batch
 flag and a stuck cancel flag. Implementation: [sync.py](../src/ida_multi_mcp/ida_mcp/sync.py),
 [ui_guard.py](../src/ida_multi_mcp/ida_mcp/ui_guard.py).

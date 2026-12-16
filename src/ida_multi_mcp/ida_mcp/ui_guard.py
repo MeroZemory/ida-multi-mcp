@@ -5,11 +5,14 @@ different treatment:
 
 1. A dialog raised *by a tool* (``warning()``, ``ask_yn()``, a Qt message box
    from plugin code, ...) blocks inside that tool's ``execute_sync`` callback.
-   ``sync.py`` scopes IDA's batch mode to the tool's main-thread run, which
-   answers every kernwin dialog with its default and never shows it. Anything
-   that still slips through as a ``QMessageBox`` is dismissed here (Escape),
-   because nobody but the tool could have opened it: IDA runs nothing else on
-   the main thread while the tool holds it.
+   By default the dialog is shown as usual and a caller waiting behind it
+   fails fast with its title. Two opt-ins answer it instead:
+   ``IDA_MCP_SUPPRESS_DIALOGS=1`` makes ``sync.py`` scope IDA's batch mode to
+   the tool's main-thread run, which answers every kernwin dialog with its
+   default and never shows it, and ``IDA_MCP_DIALOG_POLICY=dismiss`` dismisses
+   a ``QMessageBox`` the tool raised (Escape) here. Nobody but the tool could
+   have opened it: IDA runs nothing else on the main thread while the tool
+   holds it.
 
 2. A dialog raised *by the user or by IDA itself* (Jump, Options, a loader
    prompt, ...) makes IDA defer every ``execute_sync`` request until it
@@ -95,10 +98,10 @@ _timer: Any = None  # keeps the QTimer alive for the life of the process
 
 
 def dialog_policy() -> str:
-    """``dismiss`` (default): auto-dismiss message boxes a tool raised.
-    ``report``: never dismiss automatically, only fail fast and describe."""
+    """``report`` (default): never dismiss automatically, only fail fast and describe.
+    ``dismiss`` (opt-in): auto-dismiss message boxes a tool raised."""
     value = os.getenv(_POLICY_ENV, "").strip().lower()
-    return value if value in ("dismiss", "report") else "dismiss"
+    return value if value in ("dismiss", "report") else "report"
 
 
 def modal_wait_seconds() -> float:

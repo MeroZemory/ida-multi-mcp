@@ -209,13 +209,14 @@ def test_reentrant_call_reports_error_instead_of_blocking(sync_mod):
         tool()
 
 
-def test_idasync_scopes_batch_mode_to_the_tool_run(sync_mod):
-    """Dialogs raised by a tool are answered by default, not shown.
+def test_idasync_scopes_batch_mode_to_the_tool_run(sync_mod, monkeypatch):
+    """With IDA_MCP_SUPPRESS_DIALOGS=1, dialogs raised by a tool are answered, not shown.
 
     The batch flag is process-global, so it may only be set for the tool's own
     main-thread run and must be back to its previous value afterwards; the
     old leak muted every IDA dialog until restart.
     """
+    monkeypatch.setenv("IDA_MCP_SUPPRESS_DIALOGS", "1")
     observed = {}
 
     @sync_mod.idasync
@@ -228,9 +229,13 @@ def test_idasync_scopes_batch_mode_to_the_tool_run(sync_mod):
     assert sync_mod._test_batch_state["value"] == 0
 
 
-def test_batch_mode_opt_out_keeps_interactive_prompts(sync_mod, monkeypatch):
-    """IDA_MCP_SUPPRESS_DIALOGS=0 restores upstream behaviour: no batch at all."""
-    monkeypatch.setenv("IDA_MCP_SUPPRESS_DIALOGS", "0")
+@pytest.mark.parametrize("value", [None, "", "0", "off", "maybe"])
+def test_batch_mode_is_opt_in(sync_mod, monkeypatch, value):
+    """Unless IDA_MCP_SUPPRESS_DIALOGS is set to a true value, tools prompt as before (#40)."""
+    if value is None:
+        monkeypatch.delenv("IDA_MCP_SUPPRESS_DIALOGS", raising=False)
+    else:
+        monkeypatch.setenv("IDA_MCP_SUPPRESS_DIALOGS", value)
 
     @sync_mod.idasync
     def tool():
@@ -240,8 +245,26 @@ def test_batch_mode_opt_out_keeps_interactive_prompts(sync_mod, monkeypatch):
     sys.modules["idc"].batch.assert_not_called()
 
 
-def test_preexisting_batch_mode_is_preserved(sync_mod):
+@pytest.mark.parametrize(
+    ("value", "policy"),
+    [(None, "report"), ("", "report"), ("bogus", "report"), ("report", "report"), ("dismiss", "dismiss")],
+)
+def test_auto_dismiss_is_opt_in(sync_mod, monkeypatch, value, policy):
+    """Message boxes a tool raised are only auto-dismissed with IDA_MCP_DIALOG_POLICY=dismiss."""
+    _ = sync_mod  # installs the IDA stubs the package import below needs
+    import importlib
+
+    guard = importlib.import_module(f"{_PKG}.ui_guard")
+    if value is None:
+        monkeypatch.delenv("IDA_MCP_DIALOG_POLICY", raising=False)
+    else:
+        monkeypatch.setenv("IDA_MCP_DIALOG_POLICY", value)
+    assert guard.dialog_policy() == policy
+
+
+def test_preexisting_batch_mode_is_preserved(sync_mod, monkeypatch):
     """Headless idalib already runs in batch mode; a tool must not clear it."""
+    monkeypatch.setenv("IDA_MCP_SUPPRESS_DIALOGS", "1")
     sync_mod._test_batch_state["value"] = 1
 
     @sync_mod.idasync
@@ -298,14 +321,19 @@ def test_native_cancel_timer_is_cancelled_on_fast_calls(sync_mod):
     assert kernwin.set_cancelled.call_count == 0, "timer was not cancelled"
 
 
-def test_failing_tool_restores_batch_mode(sync_mod):
+def test_failing_tool_restores_batch_mode(sync_mod, monkeypatch):
+    monkeypatch.setenv("IDA_MCP_SUPPRESS_DIALOGS", "1")
+    entered = {}
+
     @sync_mod.idasync
     def failing_tool():
+        entered["batch"] = sync_mod._test_batch_state["value"]
         raise ValueError("boom")
 
     with pytest.raises(ValueError, match="boom"):
         failing_tool()
 
+    assert entered["batch"] == 1
     assert sync_mod._test_batch_state["value"] == 0
     assert sync_mod.call_stack.empty()
 

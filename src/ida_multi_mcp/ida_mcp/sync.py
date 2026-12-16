@@ -80,13 +80,14 @@ def _get_native_cancel_grace_seconds() -> float:
 # leak (dialogs muted until restart) came from toggling it off the main thread
 # around overlapping requests; that cannot happen here.
 #
-# Set IDA_MCP_SUPPRESS_DIALOGS=0 to keep interactive prompting during tools.
+# Opt-in: set IDA_MCP_SUPPRESS_DIALOGS=1. By default tools prompt as before, and a
+# caller blocked behind such a dialog fails fast with its title (ui_guard).
 _SUPPRESS_DIALOGS_ENV = "IDA_MCP_SUPPRESS_DIALOGS"
 
 
 def _suppress_dialogs_enabled() -> bool:
     value = os.getenv(_SUPPRESS_DIALOGS_ENV, "").strip().lower()
-    return value not in ("0", "false", "no", "off")
+    return value in ("1", "true", "yes", "on")
 
 
 # Read-only tools are dispatched with MFF_READ. IDA's contract: MFF_WRITE
