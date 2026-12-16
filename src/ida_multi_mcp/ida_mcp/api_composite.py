@@ -19,7 +19,7 @@ import idautils
 import idc
 
 from .rpc import tool, unsafe
-from .sync import idasync, tool_timeout, IDAError
+from .sync import IDAError, idaread, idasync, tool_timeout
 from .utils import (
     decompile_function_safe,
     extract_function_constants,
@@ -271,7 +271,7 @@ def _analyze_function_internal(
 
 
 @tool
-@idasync
+@idaread
 @tool_timeout(120.0)
 def analyze_function(
     addr: Annotated[str, "Function address or name"],
@@ -295,7 +295,7 @@ def analyze_function(
 
 
 @tool
-@idasync
+@idaread
 @tool_timeout(180.0)
 def analyze_component(
     addrs: Annotated[list[str] | str, "Function addresses (comma-separated or list)"],
@@ -545,7 +545,7 @@ _MAX_TRACE_EDGES = 500
 
 
 @tool
-@idasync
+@idaread
 @tool_timeout(120.0)
 def trace_data_flow(
     addr: Annotated[str, "Starting address"],

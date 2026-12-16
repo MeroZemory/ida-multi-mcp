@@ -71,6 +71,7 @@ def ida_mcp_modules(monkeypatch):
 
     sync.IDAError = IDAError
     sync.idasync = lambda func: func
+    sync.idaread = lambda func: func
     sync.tool_timeout = lambda seconds: (lambda func: setattr(func, "__ida_mcp_timeout_sec__", seconds) or func)
     monkeypatch.setitem(sys.modules, "ida_multi_mcp.ida_mcp.sync", sync)
 

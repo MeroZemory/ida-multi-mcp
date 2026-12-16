@@ -1,10 +1,31 @@
 # Troubleshooting
 
-Last updated: 2026-09-19
+Last updated: 2026-11-24
 
 [← back to README](../README.md)
 
 ## Troubleshooting
+
+<details>
+<summary>"IDA is blocked by a modal dialog ..." / tool calls hang while a dialog is open</summary>
+
+Read-only tools and resources keep working while a modal dialog (xrefs window, Jump box,
+warning, ...) is open: they are dispatched with IDA's `MFF_READ`, which IDA runs even then.
+Tools that modify the database use `MFF_WRITE`, which IDA holds until the dialog closes;
+they fail after `IDA_MCP_MODAL_WAIT_SEC` (default 3s) with the dialog's title instead of
+hanging, and are abandoned, so they do not run later when the dialog closes. Close the dialog
+and retry, or call `ui_dialogs(action="list")` to see it and `ui_dialogs(action="dismiss")`
+to close it. `IDA_MCP_READ_UNDER_MODAL=0` dispatches everything with `MFF_WRITE` again.
+
+A dialog raised by a tool itself is shown as usual, and calls waiting behind it fail fast
+with its title. Two opt-ins answer such dialogs instead: `IDA_MCP_SUPPRESS_DIALOGS=1`
+answers them with their defaults (batch mode, scoped to that tool's run) and never shows
+them, and `IDA_MCP_DIALOG_POLICY=dismiss` auto-dismisses a message box the tool raised.
+If IDA stops showing dialogs at all, `ui_dialogs(action="unstick")` resets a leaked batch
+flag and a stuck cancel flag. Implementation: [sync.py](../src/ida_multi_mcp/ida_mcp/sync.py),
+[ui_guard.py](../src/ida_multi_mcp/ida_mcp/ui_guard.py).
+
+</details>
 
 <details>
 <summary>"input identity changed or could not be verified" after updating</summary>
