@@ -1582,11 +1582,13 @@ def classify_functions(
         addrs_list = normalize_list_input(addrs)
         func_eas = [parse_address(a) for a in addrs_list]
 
+    # Paginate before counting callees, which walks every instruction.
+    func_eas = [ea for ea in func_eas if idaapi.get_func(ea)]
+    page = paginate(func_eas, offset, count)
+
     classified = []
-    for ea in func_eas:
+    for ea in page["data"]:
         func = idaapi.get_func(ea)
-        if not func:
-            continue
         callee_count = 0
         for item_ea in idautils.FuncItems(ea):
             for xref in idautils.XrefsFrom(item_ea, 0):
@@ -1599,8 +1601,8 @@ def classify_functions(
             "type": _classify_func(func, callee_count),
         })
 
-    page = paginate(classified, offset, count)
-    page["total_classified"] = len(classified)
+    page["data"] = classified
+    page["total_classified"] = len(func_eas)
     return page
 
 
@@ -1632,11 +1634,23 @@ def func_profile(
         addrs_list = normalize_list_input(addrs)
         func_eas = [parse_address(a) for a in addrs_list]
 
+    func_eas = [ea for ea in func_eas if idaapi.get_func(ea)]
+    total = len(func_eas)
+
+    # size and name need no body scan, so profile only the requested page.
+    # The other keys are the scan's own output and still need every function.
+    page = None
+    if sort_by not in ("complexity", "xref_count", "callee_count"):
+        if sort_by == "name":
+            func_eas.sort(key=lambda ea: (idaapi.get_func_name(ea) or "").lower(), reverse=descending)
+        else:
+            func_eas.sort(key=lambda ea: idaapi.get_func(ea).size(), reverse=descending)
+        page = paginate(func_eas, offset, count)
+        func_eas = page["data"]
+
     profiles = []
     for ea in func_eas:
         func = idaapi.get_func(ea)
-        if not func:
-            continue
 
         fc = idaapi.FlowChart(func)
         bb_count = 0
@@ -1674,14 +1688,10 @@ def func_profile(
             "string_count": string_count,
         })
 
-    sort_keys = {"size": "size", "complexity": "complexity", "xref_count": "xref_count",
-                 "callee_count": "callee_count", "name": "name"}
-    key = sort_keys.get(sort_by, "size")
-    if key == "name":
-        profiles.sort(key=lambda p: p["name"].lower(), reverse=descending)
+    if page is None:
+        profiles.sort(key=lambda p: p[sort_by], reverse=descending)
+        page = paginate(profiles, offset, count)
     else:
-        profiles.sort(key=lambda p: p.get(key, 0), reverse=descending)
-
-    page = paginate(profiles, offset, count)
-    page["total_profiled"] = len(profiles)
+        page["data"] = profiles
+    page["total_profiled"] = total
     return page
