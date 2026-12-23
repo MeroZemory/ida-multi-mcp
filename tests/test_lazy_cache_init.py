@@ -147,6 +147,38 @@ class TestApiCoreLazyCaches:
         assert first == second
         assert first[0]["data"] == [{"addr": "0x2000", "name": "g_data"}]
 
+    def test_interrupted_globals_build_is_not_cached(self, ida_mcp_modules):
+        """A timeout mid-scan used to leave a partial list cached for good."""
+        api_core, _ = ida_mcp_modules
+        api_core._globals_cache = None
+        api_core.idaapi.get_func.return_value = None
+
+        def interrupted():
+            yield (0x1000, "g_first")
+            raise TimeoutError
+
+        api_core.idautils.Names.side_effect = interrupted
+        with pytest.raises(TimeoutError):
+            api_core.list_globals({"offset": 0, "count": 50, "filter": ""})
+
+        assert api_core._globals_cache is None
+
+    def test_init_caches_replaces_existing_caches(self, ida_mcp_modules):
+        """Opening another database in the same process must not keep the old lists."""
+        api_core, _ = ida_mcp_modules
+        api_core._strings_cache = [(0x1, "old")]
+        api_core._funcs_cache = [{"addr": "0xdead", "name": "old"}]
+        api_core._globals_cache = [{"addr": "0xbeef", "name": "old"}]
+        api_core.idautils.Strings.return_value = []
+        api_core.idautils.Functions.return_value = [0x1000]
+        api_core.idautils.Names.return_value = []
+
+        api_core.init_caches()
+
+        assert api_core._strings_cache == []
+        assert [f["addr"] for f in api_core._funcs_cache] == ["0x1000"]
+        assert api_core._globals_cache == []
+
     def test_refresh_caches_rebuilds_all_caches(self, ida_mcp_modules):
         api_core, _ = ida_mcp_modules
         api_core._strings_cache = [("stale", "value")]

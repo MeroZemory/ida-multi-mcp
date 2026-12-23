@@ -63,6 +63,23 @@ def test_plugin_init_autostarts_only_in_gui(monkeypatch):
     plugin.start_server.assert_called_once()
 
 
+def test_premature_caches_are_rebuilt_once_after_analysis(monkeypatch):
+    module = _load_plugin_module(monkeypatch, is_idaq=True)
+    ida_mcp = types.ModuleType("ida_multi_mcp.ida_mcp")
+    ida_mcp.init_caches = MagicMock()
+    monkeypatch.setitem(sys.modules, "ida_multi_mcp.ida_mcp", ida_mcp)
+    plugin = module.IdaMultiMcpPlugin()
+    hooks = module.IdbHooks(plugin)
+
+    hooks.auto_empty_finally()
+    ida_mcp.init_caches.assert_not_called()
+
+    plugin.caches_premature = True
+    hooks.auto_empty_finally()
+    hooks.auto_empty_finally()
+    ida_mcp.init_caches.assert_called_once()
+
+
 def test_plugin_init_skips_autostart_in_headless(monkeypatch):
     module = _load_plugin_module(monkeypatch, is_idaq=False)
     plugin = module.IdaMultiMcpPlugin()

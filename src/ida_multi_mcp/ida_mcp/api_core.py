@@ -92,10 +92,12 @@ def _get_globals_cache() -> list["Global"]:
     """Get cached globals list, building cache on first access."""
     global _globals_cache
     if _globals_cache is None:
-        _globals_cache = []
-        for addr, name in idautils.Names():
-            if not idaapi.get_func(addr) and name is not None:
-                _globals_cache.append(Global(addr=hex(addr), name=name))
+        # Assign only once complete: a timeout mid-scan must not leave a partial cache.
+        _globals_cache = [
+            Global(addr=hex(addr), name=name)
+            for addr, name in idautils.Names()
+            if not idaapi.get_func(addr) and name is not None
+        ]
     return _globals_cache
 
 
@@ -106,7 +108,11 @@ def invalidate_globals_cache():
 
 
 def init_caches():
-    """Build caches on plugin startup."""
+    """Build caches on plugin startup, replacing any from an earlier database."""
+    invalidate_strings_cache()
+    invalidate_funcs_cache()
+    invalidate_globals_cache()
+
     t0 = time.perf_counter()
     strings = _get_strings_cache()
     t1 = time.perf_counter()
