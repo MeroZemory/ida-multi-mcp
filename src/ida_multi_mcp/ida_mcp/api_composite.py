@@ -175,16 +175,11 @@ def _filter_constants(raw: list[dict], limit: int = _TOP_CONSTANTS) -> list[dict
     """Drop boring constants, return top N by absolute value."""
     out = []
     for c in raw:
-        val = c.get("value", 0)
-        if not isinstance(val, int):
-            continue
+        val = c["decimal"]
         if abs(val) < 0x100 or val in _BORING_CONSTANTS:
             continue
         out.append(c)
-    out.sort(
-        key=lambda c: abs(c.get("value", 0)) if isinstance(c.get("value"), int) else 0,
-        reverse=True,
-    )
+    out.sort(key=lambda c: abs(c["decimal"]), reverse=True)
     return out[:limit]
 
 

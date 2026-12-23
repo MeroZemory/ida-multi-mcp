@@ -102,3 +102,10 @@ def test_profile_scans_everything_for_computed_keys(ida):
     assert len(page["data"]) == 2
     assert page["total_profiled"] == 5
     assert ida.analysis.idaapi.FlowChart.call_count == 5
+
+
+def test_filter_constants_keeps_interesting_values(ida):
+    raw = [{"addr": "0x1", "value": hex(v), "decimal": v}
+           for v in (0, 0x10, 0x1234, 0xEDB88320, 0xFFFFFFFF)]
+
+    assert [c["decimal"] for c in ida.composite._filter_constants(raw)] == [0xEDB88320, 0x1234]
