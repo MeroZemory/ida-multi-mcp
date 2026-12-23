@@ -422,7 +422,6 @@ class IdaMultiMcpServer:
                     cache_id = cache.store(structured_text, tool_name=name, instance_id=instance_id)
 
                     preview_structured = _schema_preserving_preview(structured, max_output)
-                    preview_text = _json_text(preview_structured)
 
                     truncation_notice = (
                         f"\n\n--- TRUNCATED ---\n"
@@ -433,7 +432,8 @@ class IdaMultiMcpServer:
 
                     return {
                         "content": [
-                            {"type": "text", "text": preview_text[:max_output] + truncation_notice}
+                            # A prefix of the cached text, so offset=max_output continues it.
+                            {"type": "text", "text": structured_text[:max_output] + truncation_notice}
                         ] + analysis_note,
                         "structuredContent": preview_structured,
                         "isError": False,

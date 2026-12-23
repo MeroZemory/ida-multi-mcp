@@ -152,7 +152,7 @@ class TestProxiedTruncation:
         with patch.object(server.router, "route_request", return_value=ida_response):
             resp = _call(server, "tools/call", {
                 "name": "some_ida_tool",
-                "arguments": {"instance_id": iid, "max_output_chars": 500},
+                "arguments": {"instance_id": iid, "max_output_chars": 5000},
             })
 
         result = resp["result"]
@@ -160,6 +160,14 @@ class TestProxiedTruncation:
         text = result["content"][0]["text"]
         assert "TRUNCATED" in text
         assert "cache_id" in text
+
+        # The advertised offset must continue exactly where the preview stopped.
+        cache_id = text.split("cache_id: ")[1].split("\n")[0]
+        rest = _call(server, "tools/call", {
+            "name": "get_cached_output",
+            "arguments": {"cache_id": cache_id, "offset": 5000, "size": 0},
+        })["result"]["content"][0]["text"]
+        assert json.loads(text.split("\n\n--- TRUNCATED ---")[0] + rest) == big_result
 
 
 # ---------------------------------------------------------------------------
