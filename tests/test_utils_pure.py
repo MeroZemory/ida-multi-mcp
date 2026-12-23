@@ -251,6 +251,11 @@ class TestPatternFilter:
         assert len(result) == 1
         assert result[0]["name"] == "foo_bar"
 
+    def test_glob_is_anchored_and_case_insensitive(self):
+        data = [{"name": "ReadFile"}, {"name": "CreateFileA"}, {"name": "xReadFile"}]
+        assert pattern_filter(data, "read*", "name") == [{"name": "ReadFile"}]
+        assert pattern_filter(data, "*FILE", "name") == [{"name": "ReadFile"}, {"name": "xReadFile"}]
+
     def test_regex(self):
         data = [{"name": "func_123"}, {"name": "func_abc"}]
         result = pattern_filter(data, "/func_\\d+/", "name")

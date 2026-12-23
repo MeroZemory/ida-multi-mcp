@@ -847,7 +847,8 @@ def pattern_filter(data: list[T], pattern: str, key: str) -> list[T]:
         raise IDAError(f"Pattern too long: maximum {_MAX_PATTERN_LENGTH} characters")
 
     regex = None
-    use_glob = False
+    glob_match = None
+    needle = pattern.lower()
 
     # Regex pattern: /pattern/flags
     if pattern.startswith("/") and pattern.count("/") >= 2:
@@ -870,7 +871,7 @@ def pattern_filter(data: list[T], pattern: str, key: str) -> list[T]:
             regex = None
     # Glob pattern: contains * or ?
     elif "*" in pattern or "?" in pattern:
-        use_glob = True
+        glob_match = re.compile(fnmatch.translate(needle)).match
 
     def get_value(item) -> str:
         try:
@@ -883,9 +884,9 @@ def pattern_filter(data: list[T], pattern: str, key: str) -> list[T]:
         text = get_value(item)
         if regex is not None:
             return bool(regex.search(text))
-        if use_glob:
-            return fnmatch.fnmatch(text.lower(), pattern.lower())
-        return pattern.lower() in text.lower()
+        if glob_match is not None:
+            return bool(glob_match(text.lower()))
+        return needle in text.lower()
 
     return [item for item in data if matches(item)]
 
