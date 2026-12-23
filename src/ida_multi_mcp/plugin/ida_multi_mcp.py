@@ -108,6 +108,7 @@ class IdaMultiMcpPlugin(idaapi.plugin_t):
         self.instance_id = None
         self.server_port = None
         self.hooks_installed = False
+        self.caches_premature = False
 
     def init(self):
         """Plugin initialization — install hooks, start if DB already open."""
@@ -167,7 +168,9 @@ class IdaMultiMcpPlugin(idaapi.plugin_t):
             return
 
         try:
-            # Initialize caches (function cache, etc.)
+            # Initialize caches (function cache, etc.). On a new database this
+            # runs before auto-analysis; IdbHooks rebuilds them once it is done.
+            self.caches_premature = not idaapi.auto_is_ok()
             init_caches()
         except Exception as e:
             print(f"[ida-multi-mcp] Cache init warning: {e}")
@@ -282,7 +285,7 @@ class IdaMultiMcpPlugin(idaapi.plugin_t):
 
 
 class IdbHooks(idaapi.IDB_Hooks):
-    """IDB hooks for detecting database close (binary change detection)."""
+    """IDB hooks for database close and the end of the initial auto-analysis."""
 
     def __init__(self, plugin):
         super().__init__()
@@ -292,6 +295,18 @@ class IdbHooks(idaapi.IDB_Hooks):
         """Called when database is being closed — stop server and unregister."""
         print("[ida-multi-mcp] Database closing")
         self.plugin.stop_server()
+        return 0
+
+    def auto_empty_finally(self):
+        """Called when auto-analysis is done — rebuild caches filled before it."""
+        if self.plugin.caches_premature:
+            self.plugin.caches_premature = False
+            try:
+                from ida_multi_mcp.ida_mcp import init_caches
+
+                init_caches()
+            except Exception as e:
+                print(f"[ida-multi-mcp] Cache rebuild warning: {e}")
         return 0
 
 
